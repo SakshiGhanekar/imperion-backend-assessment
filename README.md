@@ -1,94 +1,138 @@
-# Imperion Data Systems — Backend Engineering Intern Technical Assessment
+# Imperion Data Systems — Multi-Tenant Lead Ingestion, AI Qualification & Dual-Write CRM Sync Engine
 
-**Duration:** 72 Hours from Receipt  
-**Submission Format:** Private GitHub Repository (preserving full `.git` history)  
-**Primary Stack:** Python 3.11+, FastAPI, PostgreSQL 15+ (Async SQLAlchemy 2.0 + Alembic), Redis, Celery, Docker Compose
+A production-grade multi-tenant webhook ingestion, asynchronous AI lead qualification, and transactional outbox CRM sync service built with **FastAPI**, **PostgreSQL 15 (Async SQLAlchemy 2.0 + Alembic + Row-Level Security)**, **Redis**, **Celery + Celery Beat**, and **Docker Compose**.
 
 ---
 
-## 1. Context & Problem Statement
+## Quick Start (Zero-Touch Boot & Verification)
 
-At **Imperion Data Systems**, we build multi-tenant AI automation and revenue infrastructure where external events (leads, messages, CRM updates) arrive in unpredictable bursts across isolated client organizations. In production, external webhooks retry aggressively, LLM APIs rate-limit or return malformed JSON, and downstream client CRMs experience transient outages.
+```bash
+cp .env.example .env
+docker compose up --build -d
+docker compose exec api pytest -v
+```
 
-Your task is to design and build a **Multi-Tenant Event Ingestion, AI Lead Qualification & Dual-Write CRM Sync Engine**. The system must ingest incoming lead webhooks with low edge latency, qualify and score them asynchronously using an LLM, enforce strict tenant data isolation at the database level, and reliably synchronize qualified leads to a downstream CRM service without split-brain data drift.
+*(On Windows PowerShell: `Copy-Item .env.example .env; docker compose up --build -d; docker compose exec api pytest -v`)*
 
----
-
-## 2. Core Functional & Architectural Requirements
-
-### A. Low-Latency, Authenticated Webhook Edge
-* **Endpoint:** `POST /v1/webhooks/{tenant_slug}/leads`
-* **Signature Verification:** Validate the `X-Imperion-Signature` header using HMAC-SHA256 over the raw request payload against the tenant's secret key using constant-time comparison. Reject missing or invalid signatures with `401 Unauthorized`.
-* **Idempotency Under Concurrency:** Clients frequently fire duplicate webhooks concurrently. Enforce strict idempotency using `X-Idempotency-Key` (and composite uniqueness on `(tenant_id, external_lead_id)`). If 50 identical requests arrive within 200ms, the system must create **only one** lead record and enqueue **only one** qualification job, returning a clean `200 OK` or `202 Accepted` on duplicates without raising unhandled integrity errors.
-* **Non-Blocking Edge:** The endpoint must persist the raw event and enqueue background processing quickly (targeting `< 50ms` local response time). Never block the HTTP worker on LLM or downstream CRM network calls.
-
-### B. Strict Multi-Tenant Data Isolation (Database + Application Layer)
-* **Schema & Migrations:** Model `tenants`, `leads`, `qualification_results`, and `outbox_events` (or `delivery_attempts`) using **Async SQLAlchemy 2.0** and **Alembic** migrations. Do not use `Base.metadata.create_all()` in application startup.
-* **PostgreSQL Row-Level Security (RLS):** Enforce tenant isolation directly in PostgreSQL using RLS policies driven by transaction-scoped session variables (`SET LOCAL app.current_tenant_id = ...`), paired with mandatory tenant-scoped FastAPI dependencies and explicit tenant context propagation into Celery workers.
-* **Tenant-Scoped Read & Replay Endpoints:**
-  * `GET /v1/leads` (cursor- or offset-paginated, filterable by `status` and `tier`)
-  * `GET /v1/leads/{lead_id}`
-  * `POST /v1/leads/{lead_id}/replay` (re-triggers downstream CRM dispatch for failed deliveries)
-  * Requests authenticated for Tenant A must never read, mutate, or infer the existence of Tenant B's records (return `404 Not Found` on cross-tenant ID lookups).
-
-### C. Resilient Async AI Qualification Pipeline (Celery + Redis)
-* **Queue Semantics:** Configure Celery workers with `acks_late=True`, explicit soft/hard time limits, and safe task serialization.
-* **Structured LLM Qualification:** Enrich each incoming lead (name, company, email, message, source metadata) via an LLM call that outputs a strictly validated Pydantic structure:
-  * `score` (`int`, `0–100`)
-  * `tier` (`HOT` | `WARM` | `COLD`)
-  * `intent_category` (`str`)
-  * `reasoning` (`str`, max 250 chars)
-  * *(Note: Support both a real LLM API key via environment variables and the included local mock LLM endpoint in `docker-compose.yml` so the entire suite runs deterministically offline.)*
-* **Fault Tolerance & Dead-Letter Routing:**
-  * Transient upstream failures (`429 Too Many Requests`, `502/503/504`, network timeouts) must trigger exponential backoff with jitter.
-  * Malformed LLM JSON or schema validation failures must trigger a bounded self-correction retry (max 2 attempts) before routing permanently poisoned payloads to a Dead-Letter Queue (DLQ) / `FAILED_PERMANENT` status with full error diagnostics.
-
-### D. Dual-Write Durability & Compensating State Machine
-* Once a lead is scored, the qualification result must be committed in PostgreSQL **and** delivered via HTTP `POST` to the tenant's downstream CRM webhook URL (provided via a mock CRM container in `docker-compose.yml` that intentionally injects random `503` errors and latency spikes).
-* **Preventing Split-Brain Drift:** Implement a **Transactional Outbox** pattern or explicit compensating state machine (`INGESTED` -> `SCORED` -> `DISPATCH_PENDING` -> `DISPATCHED` / `DISPATCH_FAILED`) so that:
-  1. A crash or `503` storm from the mock CRM never causes a scored lead to be silently dropped.
-  2. Retries include a deterministic delivery idempotency header (`X-Delivery-ID`) so the downstream CRM never receives duplicate lead creations.
-  3. Include a periodic Celery Beat reconciliation sweep that detects and recovers leads stuck in `DISPATCH_PENDING` beyond a configurable SLA threshold.
-
-### E. Auditing & Refactoring Legacy Starter Code
-* The starter repository includes `app/services/legacy_processor.py`, which handles baseline webhook parsing, tenant lookup, and synchronous downstream forwarding.
-* **Do not delete this file and rewrite from scratch.** You must audit `legacy_processor.py`, fix its concurrency, security, and async-safety defects, and integrate it cleanly into your architecture. Document every defect you uncovered and how you resolved it inside `ARCHITECTURE.md`.
-
-### F. Observability & Integration Testing
-* **Structured JSON Logging:** Emit structured JSON logs across FastAPI and Celery containing `timestamp`, `level`, `correlation_id`, `tenant_id`, `lead_id`, and `event`. Propagate `correlation_id` from the incoming webhook header (or generate one) through Celery task headers to the outbound CRM request.
-* **Deep Health Check:** `GET /health/ready` must actively verify PostgreSQL connectivity, Redis connectivity, and at least one responsive Celery worker.
-* **Adversarial Integration Suite (`pytest`):** Write automated integration tests executing against live PostgreSQL, Redis, and mock services inside Docker (do not mock the database or Redis):
-  1. **Concurrency Burst Test:** Fire 30 parallel identical webhooks (`asyncio.gather`) and verify exactly 1 database lead row, 1 LLM call, and 1 CRM dispatch occur.
-  2. **Cross-Tenant Isolation Test:** Ingest leads under Tenant A and Tenant B, then verify Tenant A cannot list, fetch, or replay Tenant B's leads—and verify RLS blocks raw session queries lacking tenant context.
-  3. **Chaos & Dual-Write Recovery Test:** Simulate LLM malformed JSON responses and downstream CRM `503` bursts, verifying backoff retries, DLQ routing, and eventual consistency via the outbox/reconciliation worker.
+### What Happens Automatically on Boot
+1. `postgres`, `redis`, and `mock_services` start and pass health checks.
+2. `migrate` executes `alembic upgrade head` using `MIGRATION_DATABASE_URL` (`imperion`), idempotently creates the non-superuser `NOBYPASSRLS` role `imperion_app`, creates all tables/constraints, grants least-privilege permissions, and enables + forces PostgreSQL Row-Level Security (RLS) on all tenant-owned tables.
+3. `api`, `celery_worker`, and `celery_beat` boot using `DATABASE_URL` (`imperion_app`).
 
 ---
 
-## 3. Mandatory AI-Assisted Engineering Protocol (`AI_WORKFLOW.md`)
+## Services & Ports
 
-Using AI coding assistants (Claude, ChatGPT, Cursor, Antigravity, Copilot) is **encouraged**—we expect strong engineers to use modern AI tooling effectively. However, how you architect before prompting, constrain generated code, and catch subtle AI blind spots is a core part of this evaluation.
-
-You must include **`AI_WORKFLOW.md`** in the root of your repository covering:
-1. **Architecture Before Prompting:** Outline the core schema, state transitions, and locking strategy you designed *before* asking an AI to write implementation code.
-2. **Prompt & Session Logs:** Include exported Markdown transcripts (or shareable links) of the key AI sessions used during design, implementation, and debugging.
-3. **AI Critique & Defect Catch Log:** Document **at least 3 specific instances** where an AI assistant produced flawed, insecure, or suboptimal code (e.g., blocking calls inside `async def`, SQLAlchemy session lifecycle bugs, incomplete tenant scoping, or race-prone idempotency checks) and explain how you identified and corrected each issue.
+| Service | Port | Role |
+| --- | --- | --- |
+| `api` | `8000` | FastAPI HTTP edge (`uvicorn`) — webhooks, tenant-scoped read/replay APIs, `/health/ready` |
+| `celery_worker` | — | Consumes `qualification`, `crm_dispatch`, and `reconciliation` queues (`acks_late=True`) |
+| `celery_beat` | — | Periodic reconciliation sweep recovering stuck `DISPATCH_PENDING` / expired `PROCESSING` outbox rows |
+| `postgres` | `5432` | PostgreSQL 15 with forced RLS policies (`imperion_leads`) |
+| `redis` | `6379` | Celery broker, result backend, and durable `dlq` queue |
+| `mock_services` | `8001` | Deterministic offline Mock LLM (`/mock-llm/qualify`) and Mock CRM (`/mock-crm/leads`, `/mock-crm/stats`) |
 
 ---
 
-## 4. Deliverables & Verification Checklist
+## Common Operational Commands
 
-Your repository must contain:
-* `README.md` — Exact commands to boot the stack, run migrations, execute tests, and trigger a sample webhook.
-* `ARCHITECTURE.md` — System diagram (ASCII/Mermaid), database schema & RLS design, dual-write failure handling, and the `legacy_processor.py` bug audit report.
-* `AI_WORKFLOW.md` — Your AI workflow breakdown, prompt transcripts, and critique log.
-* `.env.example` — All required configuration keys with safe local defaults.
+### 1. Check Deep Readiness (`GET /health/ready`)
+Actively probes PostgreSQL (`SELECT 1`), Redis (`PING`), and responsive Celery workers (`control.ping`):
+```bash
+curl -s http://localhost:8000/health/ready
+```
 
-### Submission Rules
-* **Git History Integrity:** Submit a repository with incremental, meaningful commits showing your engineering progression. Single-commit code dumps or repositories with stripped `.git` history will not be reviewed.
-* **Zero-Touch Boot:** Reviewers will evaluate your submission by running:
-  ```bash
-  cp .env.example .env
-  docker compose up --build -d
-  docker compose exec api pytest -v
-  ```
-  Everything must build, migrate, boot, and pass tests cleanly without manual database intervention.
+### 2. Run Migrations Manually
+Migrations run automatically on `docker compose up`, or manually via:
+```bash
+docker compose run --rm migrate alembic upgrade head
+```
+
+### 3. Seed Local Demo Tenants (`acme` & `globex`)
+```bash
+docker compose exec api python -m app.seed
+```
+This creates two sample tenants:
+- **`acme`**: `webhook_secret = acme_local_webhook_secret`, `api_key = acme_local_api_key`
+- **`globex`**: `webhook_secret = globex_local_webhook_secret`, `api_key = globex_local_api_key`
+
+### 4. Trigger a Signed Sample Webhook (`POST /v1/webhooks/{tenant_slug}/leads`)
+```bash
+docker compose exec api python -c "
+import hashlib, hmac, json, httpx
+
+body = json.dumps({
+    'external_lead_id': 'crm-lead-1001',
+    'name': 'Alex Rivera',
+    'company': 'Acme Robotics',
+    'email': 'alex@acmerobotics.io',
+    'message': 'Looking for enterprise pricing and onboarding this week.',
+    'source_metadata': {'channel': 'pricing_page'}
+}).encode()
+
+sig = hmac.new(b'acme_local_webhook_secret', body, hashlib.sha256).hexdigest()
+resp = httpx.post(
+    'http://127.0.0.1:8000/v1/webhooks/acme/leads',
+    content=body,
+    headers={
+        'Content-Type': 'application/json',
+        'X-Imperion-Signature': sig,
+        'X-Idempotency-Key': 'idem-demo-1001',
+        'X-Correlation-ID': 'corr-demo-1001',
+    },
+)
+print(resp.status_code, resp.json())
+"
+```
+
+### 5. Query Tenant-Scoped Leads & Replay Failed Deliveries
+Authenticate using either `Authorization: Bearer <api_key>` or `X-Tenant-Slug` + `X-Imperion-Secret`:
+
+```bash
+# List leads (supports limit, offset, status, tier)
+curl -s -H "Authorization: Bearer acme_local_api_key" \
+  "http://localhost:8000/v1/leads?limit=20&offset=0&tier=HOT"
+
+# Fetch single lead detail (returns 404 for unknown or cross-tenant IDs)
+curl -s -H "Authorization: Bearer acme_local_api_key" \
+  "http://localhost:8000/v1/leads/<lead_id>"
+
+# Replay a DISPATCH_FAILED lead (reuses deterministic X-Delivery-ID)
+curl -s -X POST -H "Authorization: Bearer acme_local_api_key" \
+  "http://localhost:8000/v1/leads/<lead_id>/replay"
+```
+
+### 6. Run Tests
+```bash
+# Full unit + live Docker integration suite
+docker compose exec api pytest -v
+
+# Unit tests only
+docker compose exec api pytest tests/unit -v
+
+# Live Docker integration tests only
+docker compose exec api pytest tests/integration -v
+```
+
+### 7. Optional: Use Real OpenAI LLM Instead of Local Mock LLM
+Set `OPENAI_API_KEY=sk-...` (and optionally `OPENAI_MODEL=gpt-4o-mini`) in `.env` and restart `celery_worker`. When `OPENAI_API_KEY` is blank, the system deterministically routes qualification to `MOCK_LLM_URL`.
+
+---
+
+## Verified Test Results
+
+Verified from a clean zero-touch boot (`docker compose down -v && cp .env.example .env && docker compose up --build -d && docker compose exec api pytest -v`):
+
+- **Total:** `19 passed in 24.94s` (`0` failed, `0` skipped, `0` errors)
+- **Live Integration Tests (`tests/integration/` — 14 tests against live Docker PostgreSQL, Redis, Celery Worker/Beat, Mock LLM, and Mock CRM):**
+  - `test_m1_db_rls_legacy.py` (5 passed): Non-superuser `NOBYPASSRLS` role verification, fail-closed forced RLS across all 5 tenant tables, 1-connection pool reuse (`pg_backend_pid()`), FastAPI tenant dependencies, 20-way concurrent `legacy_processor.py` ingestion, eager `Lead.notes` loading, and live `503 → 503 → 200` CRM forward.
+  - `test_m2_webhook_and_apis.py` (3 passed): Raw-body HMAC-SHA256 `401` rejection + `< 50ms` warm edge latency (`~14–22ms` locally), **50 parallel identical webhooks** (`1` lead, `1` qualification, `[503, 503, 200]` CRM sync, `0` duplicate conflicts), pagination/filtering, cross-tenant `404` isolation, and live `POST /v1/leads/{id}/replay`.
+  - `test_m3_pipeline_chaos_reconciliation.py` (4 passed): Poison-pill `TRIGGER_MALFORMED_JSON` → bounded retries → `FAILED_PERMANENT` + durable Redis `dlq`, self-correction recovery + `429` transient classification + `reasoning <= 250` validation, live Celery Beat recovery of stuck `DISPATCH_PENDING` (past SLA) & crashed `PROCESSING` leases with `0` duplicate conflicts, and worker RLS isolation.
+  - `test_m4_observability_health.py` (2 passed): Deep `GET /health/ready` verifying live PostgreSQL + Redis + active Celery workers, and end-to-end `X-Correlation-ID` propagation through DB + outbox + API headers.
+- **Unit Tests (`tests/unit/test_security_and_schemas.py` — 5 passed):** HMAC-SHA256 variants, `LegacyLeadPayload`, `QualificationOutput`, deterministic `X-Delivery-ID` + URL validation + jitter backoff, and JSON log formatting + secret redaction.
+
+---
+
+## Documentation
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — System architecture diagram, schema & PostgreSQL RLS design, state machine, dual-write outbox/reconciliation design, and full `legacy_processor.py` bug audit.
+- [AI_WORKFLOW.md](./AI_WORKFLOW.md) — Pre-prompting architecture notes, exported session transcript ([docs/ai_session_transcript.md](./docs/ai_session_transcript.md)), and real defect catch log.
